@@ -6,6 +6,7 @@ import { revenueStatusFilter } from "@/lib/order-status";
 import { appliesIva } from "@/db/accounts";
 import { recalculateProduct } from "@/sync/sync-service";
 import { getCostEntryAtDate } from "@/sync/profitability";
+import { effectiveCost, loadFx } from "@/sync/fx";
 
 export const runtime = "nodejs";
 
@@ -91,16 +92,23 @@ export async function GET(request: NextRequest) {
         )
       ).rows;
 
+    const fx = await loadFx(client, account.id);
+    const costUsdCol = (await hasColumn(client, "product_costs", "cost_usd")) ? "cost_usd" : "NULL::double precision";
     const costs = (
-      await client.query<{ cost: number; tax: number; validfrom: string | Date }>(
-        `SELECT cost, tax, valid_from as validFrom FROM product_costs WHERE account_id = $1 AND product_id = $2`,
+      await client.query<{ cost: number; tax: number; validfrom: string | Date; costusd: number | null }>(
+        `SELECT cost, tax, valid_from as validFrom, ${costUsdCol} as costUsd FROM product_costs WHERE account_id = $1 AND product_id = $2`,
         [account.id, productId]
       )
-    ).rows.map((r) => ({ cost: Number(r.cost), tax: Number(r.tax), validFrom: new Date(r.validfrom).toISOString() }));
+    ).rows.map((r) => ({
+      cost: Number(r.cost),
+      tax: Number(r.tax),
+      validFrom: new Date(r.validfrom).toISOString(),
+      costUsd: r.costusd === null || r.costusd === undefined ? null : Number(r.costusd),
+    }));
 
     let rows = await loadSales();
     const stale = rows.filter((r) => {
-      const expected = getCostEntryAtDate(costs, new Date(r.datecreated).toISOString())?.cost ?? null;
+      const expected = effectiveCost(getCostEntryAtDate(costs, new Date(r.datecreated).toISOString()), fx, r.datecreated);
       const applied = r.costapplied === null ? null : Number(r.costapplied);
       if (expected === null || applied === null) return expected !== applied;
       return Math.abs(expected - applied) > 0.005;

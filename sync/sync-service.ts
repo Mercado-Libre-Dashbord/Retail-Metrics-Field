@@ -3,6 +3,7 @@ import { listProducts, listOrders, getOrderDetail, getAdsSpend, listBillingPerio
 import { revenueStatusFilter } from "@/lib/order-status";
 import { getCostEntryAtDate, allocateAdsCost, calculateNetProfit, calculateIva } from "./profitability";
 import { applyIvaPayments } from "./iva-payments";
+import { effectiveCost, loadFx } from "./fx";
 import { hasColumn } from "@/db/schema-capabilities";
 import { MlApiError } from "@/mcp/ml-client";
 
@@ -209,6 +210,8 @@ export async function syncOrders(
 ): Promise<number> {
   const hasVersion = await hasColumn(db, "orders", "sync_version");
   let synced = 0;
+  const fx = await loadFx(db, accountId);
+  const costUsdCol = (await hasColumn(db, "product_costs", "cost_usd")) ? "cost_usd" : "NULL::double precision";
 
   // Cada orden le cuesta a Mercado Libre 1 o 2 llamadas (detalle + costo de
   // envío si tiene), y antes se pedían de a una, esperando que termine la
@@ -248,23 +251,25 @@ export async function syncOrders(
           [accountId, item.productId, item.productTitle || item.productId, item.unitPrice, order.dateCreated]
         );
 
-        const costsResult = await db.query<{ cost: number; tax: number; validfrom: string | Date }>(
-          `SELECT cost, tax, valid_from as validFrom FROM product_costs WHERE account_id = $1 AND product_id = $2`,
+        const costsResult = await db.query<{ cost: number; tax: number; validfrom: string | Date; costusd: number | null }>(
+          `SELECT cost, tax, valid_from as validFrom, ${costUsdCol} as costUsd FROM product_costs WHERE account_id = $1 AND product_id = $2`,
           [accountId, item.productId]
         );
         const costs = costsResult.rows.map((r) => ({
           cost: Number(r.cost),
           tax: Number(r.tax),
           validFrom: new Date(r.validfrom).toISOString(),
+          costUsd: r.costusd === null || r.costusd === undefined ? null : Number(r.costusd),
         }));
         const entry = getCostEntryAtDate(costs, order.dateCreated);
+        const entryCost = effectiveCost(entry, fx, order.dateCreated);
         const profitInput = {
           unitPrice: item.unitPrice,
           quantity: item.quantity,
           mlCommission: item.mlCommission,
           shippingCost: item.shippingCost,
           adsCostAllocated: 0,
-          costApplied: entry?.cost ?? null,
+          costApplied: entryCost,
           // Otros impuestos salen de la alícuota de la cuenta aplicada al precio,
           // no de un valor cargado producto por producto.
           taxApplied: item.unitPrice * otherTaxRate,
@@ -277,7 +282,7 @@ export async function syncOrders(
           [
             accountId, order.id, item.productId, item.unitPrice, item.quantity,
             item.mlCommission, item.shippingCost, 0,
-            entry?.cost ?? null, profitInput.taxApplied,
+            entryCost, profitInput.taxApplied,
             calculateNetProfit(profitInput),
             ...(hasIva ? [calculateIva(profitInput)] : []),
           ]
@@ -504,14 +509,17 @@ export async function recalculateProduct(
   otherTaxRate = 0,
   appliesIva = true
 ): Promise<number> {
-  const costsResult = await db.query<{ cost: number; tax: number; validfrom: string | Date }>(
-    `SELECT cost, tax, valid_from as validFrom FROM product_costs WHERE account_id = $1 AND product_id = $2`,
+  const fx = await loadFx(db, accountId);
+  const costUsdCol = (await hasColumn(db, "product_costs", "cost_usd")) ? "cost_usd" : "NULL::double precision";
+  const costsResult = await db.query<{ cost: number; tax: number; validfrom: string | Date; costusd: number | null }>(
+    `SELECT cost, tax, valid_from as validFrom, ${costUsdCol} as costUsd FROM product_costs WHERE account_id = $1 AND product_id = $2`,
     [accountId, productId]
   );
   const costs = costsResult.rows.map((r) => ({
     cost: Number(r.cost),
     tax: Number(r.tax),
     validFrom: new Date(r.validfrom).toISOString(),
+    costUsd: r.costusd === null || r.costusd === undefined ? null : Number(r.costusd),
   }));
 
   const itemsResult = await db.query<OrderItemRow & { adscostallocated: number }>(
@@ -525,20 +533,21 @@ export async function recalculateProduct(
 
   for (const it of itemsResult.rows) {
     const entry = getCostEntryAtDate(costs, new Date(it.datecreated).toISOString());
+    const entryCost = effectiveCost(entry, fx, it.datecreated);
     const profitInput = {
       unitPrice: Number(it.unitprice),
       quantity: Number(it.quantity),
       mlCommission: Number(it.mlcommission),
       shippingCost: Number(it.shippingcost),
       adsCostAllocated: Number(it.adscostallocated ?? 0),
-      costApplied: entry?.cost ?? null,
+      costApplied: entryCost,
       taxApplied: Number(it.unitprice) * otherTaxRate,
       appliesIva,
     };
     await db.query(
       `UPDATE order_items SET cost_applied = $1, tax_applied = $2, net_profit = $3${hasIva ? ", iva_applied = $5" : ""} WHERE id = $4`,
       [
-        entry?.cost ?? null,
+        entryCost,
         profitInput.taxApplied,
         calculateNetProfit(profitInput),
         it.id,
@@ -567,10 +576,16 @@ export async function healRecentCostEdits(
   appliesIva = true,
   sinceDays = 14
 ): Promise<string[]> {
+  // Un costo en dólares no se compara contra el de pesos guardado: depende del
+  // dólar de cada día y lo resuelve el recálculo completo de cada sync.
+  const skipUsd = (await hasColumn(db, "product_costs", "cost_usd"))
+    ? `AND NOT EXISTS (SELECT 1 FROM product_costs pcu WHERE pcu.account_id = oi.account_id AND pcu.product_id = oi.product_id AND pcu.cost_usd IS NOT NULL)`
+    : "";
   const stale = await db.query<{ productid: string }>(
     `SELECT DISTINCT oi.product_id as productId
        FROM order_items oi JOIN orders o ON o.account_id = oi.account_id AND o.id = oi.order_id
       WHERE oi.account_id = $1
+        ${skipUsd}
         AND oi.product_id IN (
           SELECT product_id FROM product_costs
            WHERE account_id = $1 AND valid_from >= now() - ($2::int * interval '1 day')
@@ -973,15 +988,22 @@ async function reallocateAdsCosts(
   // si cargás el costo de un producto después, las ventas viejas de ese
   // producto nunca se reinsertan — sin esto, se quedarían con cost_applied
   // congelado en null para siempre en vez de tomar el costo recién cargado.
+  const fx = await loadFx(db, accountId);
+  const costUsdCol = (await hasColumn(db, "product_costs", "cost_usd")) ? "cost_usd" : "NULL::double precision";
   const loadCostsByProduct = async () => {
-    const costsResult = await db.query<{ productid: string; cost: number; tax: number; validfrom: string | Date }>(
-      `SELECT product_id as productId, cost, tax, valid_from as validFrom FROM product_costs WHERE account_id = $1`,
+    const costsResult = await db.query<{ productid: string; cost: number; tax: number; validfrom: string | Date; costusd: number | null }>(
+      `SELECT product_id as productId, cost, tax, valid_from as validFrom, ${costUsdCol} as costUsd FROM product_costs WHERE account_id = $1`,
       [accountId]
     );
-    const byProduct = new Map<string, { cost: number; tax: number; validFrom: string }[]>();
+    const byProduct = new Map<string, { cost: number; tax: number; validFrom: string; costUsd: number | null }[]>();
     for (const row of costsResult.rows) {
       const list = byProduct.get(row.productid) ?? [];
-      list.push({ cost: Number(row.cost), tax: Number(row.tax), validFrom: new Date(row.validfrom).toISOString() });
+      list.push({
+        cost: Number(row.cost),
+        tax: Number(row.tax),
+        validFrom: new Date(row.validfrom).toISOString(),
+        costUsd: row.costusd === null || row.costusd === undefined ? null : Number(row.costusd),
+      });
       byProduct.set(row.productid, list);
     }
     return byProduct;
@@ -1027,17 +1049,18 @@ async function reallocateAdsCosts(
       );
       const adsCostAllocated = it.counts === false ? 0 : unattributedAds + attributedAds;
       const entry = getCostEntryAtDate(costsByProduct.get(it.productid) ?? [], new Date(it.datecreated).toISOString());
+      const entryCost = effectiveCost(entry, fx, it.datecreated);
       const profitInput = {
         unitPrice: Number(it.unitprice),
         quantity: Number(it.quantity),
         mlCommission: Number(it.mlcommission),
         shippingCost: Number(it.shippingcost),
         adsCostAllocated,
-        costApplied: entry?.cost ?? null,
+        costApplied: entryCost,
         taxApplied: Number(it.unitprice) * otherTaxRate,
         appliesIva,
       };
-      values.push(it.id, adsCostAllocated, calculateNetProfit(profitInput), entry?.cost ?? null, profitInput.taxApplied);
+      values.push(it.id, adsCostAllocated, calculateNetProfit(profitInput), entryCost, profitInput.taxApplied);
       if (hasIva) values.push(calculateIva(profitInput));
 
       const base = idx * cols;
