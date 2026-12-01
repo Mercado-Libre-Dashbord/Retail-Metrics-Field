@@ -168,6 +168,21 @@ export const EXPECTED_COLUMNS: { table: string; column: string; ddl: string }[] 
     ddl: "-- Correr db/postgres/migrations/029-cursor-facturacion.sql (cursor de la descarga de la factura de ML).",
   },
   {
+    table: "product_costs",
+    column: "cost_usd",
+    ddl: "-- Correr db/postgres/migrations/030-dolar-por-dia.sql (dólar por día para los costos en USD).",
+  },
+  {
+    table: "fx_rates",
+    column: "day",
+    ddl: "-- Correr db/postgres/migrations/030-dolar-por-dia.sql (dólar por día para los costos en USD).",
+  },
+  {
+    table: "fx_overrides",
+    column: "month",
+    ddl: "-- Correr db/postgres/migrations/030-dolar-por-dia.sql (dólar por día para los costos en USD).",
+  },
+  {
     table: "products",
     column: "units_per_pack",
     ddl: "ALTER TABLE products ADD COLUMN IF NOT EXISTS units_per_pack INTEGER;",

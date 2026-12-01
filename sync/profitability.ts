@@ -2,11 +2,14 @@ export interface ProductCostEntry {
   cost: number;
   tax: number;
   validFrom: string;
+  /** Costo por unidad en dólares, si se cargó así (ver sync/fx.ts). */
+  costUsd?: number | null;
 }
 
 export interface CostEntryResult {
   cost: number;
   tax: number;
+  costUsd?: number | null;
 }
 
 export function getCostEntryAtDate(costs: ProductCostEntry[], date: string): CostEntryResult | null {
@@ -24,7 +27,7 @@ export function getCostEntryAtDate(costs: ProductCostEntry[], date: string): Cos
   // registro con validFrom <= date — pero la mejor estimación disponible para
   // esas ventas sigue siendo el primer costo que se cargó, no "sin dato".
   const chosen = best ?? earliest;
-  return chosen ? { cost: chosen.cost, tax: chosen.tax } : null;
+  return chosen ? { cost: chosen.cost, tax: chosen.tax, ...(chosen.costUsd != null ? { costUsd: chosen.costUsd } : {}) } : null;
 }
 
 export function allocateAdsCost(

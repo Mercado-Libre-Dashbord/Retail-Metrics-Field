@@ -215,10 +215,21 @@ export async function PATCH(request: NextRequest) {
     // Los impuestos ya no se guardan por producto: son una alícuota de la
     // cuenta (ver /api/account/settings). La columna `tax` queda en 0.
     if (await hasColumn(client, "product_costs", "exchange_rate")) {
-      await client.query(
-        `INSERT INTO product_costs (account_id, product_id, cost, valid_from, exchange_rate, cost_currency) VALUES ($1, $2, $3, $4, $5, $6)`,
-        [account.id, productId, cost, new Date().toISOString(), exchangeRate ?? null, costCurrency ?? "ARS"]
-      );
+      // En dólares se guarda también el valor en USD: cada venta lo multiplica
+      // por el dólar de su día (ver sync/fx.ts).
+      const costUsd =
+        costCurrency === "USD" && typeof exchangeRate === "number" && exchangeRate > 0 ? Math.round((cost! / exchangeRate) * 10000) / 10000 : null;
+      if (await hasColumn(client, "product_costs", "cost_usd")) {
+        await client.query(
+          `INSERT INTO product_costs (account_id, product_id, cost, valid_from, exchange_rate, cost_currency, cost_usd) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+          [account.id, productId, cost, new Date().toISOString(), exchangeRate ?? null, costCurrency ?? "ARS", costUsd]
+        );
+      } else {
+        await client.query(
+          `INSERT INTO product_costs (account_id, product_id, cost, valid_from, exchange_rate, cost_currency) VALUES ($1, $2, $3, $4, $5, $6)`,
+          [account.id, productId, cost, new Date().toISOString(), exchangeRate ?? null, costCurrency ?? "ARS"]
+        );
+      }
     } else {
       await client.query(
         `INSERT INTO product_costs (account_id, product_id, cost, valid_from) VALUES ($1, $2, $3, $4)`,

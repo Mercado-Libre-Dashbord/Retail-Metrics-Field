@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { withScope } from "@/db/client";
 import { hasColumn } from "@/db/schema-capabilities";
+import { refreshFxRates } from "@/sync/fx";
 import { syncProductsPage, syncOrders, syncAds, syncFullStock, syncBillingChargesDetailed, recalculate, pendingOrderIds, backfillMissingProducts } from "@/sync/sync-service";
 import { appliesIva, setOrdersSyncedThrough } from "@/db/accounts";
 import { listOrdersPage } from "@/mcp/tools";
@@ -144,6 +145,8 @@ export async function POST(request: NextRequest) {
             if (nextOffset !== null) {
               return { ...zeroed, fullStockSynced: synced, done: false, finalized: false, finalizeStep: "fullstock" as FinalizeStep, fullStockOffset: nextOffset };
             }
+            // El dólar del día antes de recalcular: los costos en USD lo usan.
+            await refreshFxRates(client);
             return { ...zeroed, fullStockSynced: synced, done: false, finalized: false, finalizeStep: "recalc" as FinalizeStep };
           }
           case "recalc": {
