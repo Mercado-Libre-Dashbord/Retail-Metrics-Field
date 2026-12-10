@@ -74,3 +74,30 @@ describe("PATCH /api/products: guarda el costo en USD", () => {
     expect(insertCall(q)).toBeTruthy();
   });
 });
+
+describe("PATCH /api/products: costUsd exacto", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    resetColumnCache();
+    vi.mocked(resolveCurrentAccount).mockResolvedValue(account);
+  });
+
+  it("con costUsd y moneda USD guarda ese valor, sin pasar por el tipo de cambio", async () => {
+    const q = db(FX);
+    await patch({ productId: "MLA1", cost: 23380, exchangeRate: 1700, costCurrency: "USD", costUsd: 14 });
+    expect(insertCall(q)![1][6]).toBe(14);
+  });
+
+  it("costUsd se ignora si la moneda es pesos", async () => {
+    const q = db(FX);
+    await patch({ productId: "MLA1", cost: 5000, exchangeRate: 1700, costCurrency: "ARS", costUsd: 14 });
+    expect(insertCall(q)![1][6]).toBeNull();
+  });
+
+  it.each([[0], [-3], ["14"], [Number.NaN]])("rechaza un costUsd inválido: %s", async (bad) => {
+    const q = db(FX);
+    const res = await patch({ productId: "MLA1", cost: 5000, costCurrency: "USD", costUsd: bad });
+    expect(res.status).toBe(400);
+    expect(insertCall(q)).toBeUndefined();
+  });
+});

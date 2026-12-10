@@ -3,6 +3,7 @@ import { withScope } from "@/db/client";
 import { hasColumn } from "@/db/schema-capabilities";
 import { resolveCurrentAccount } from "@/lib/current-account";
 import { revenueStatusFilter } from "@/lib/order-status";
+import { effectiveCost, loadFx } from "@/sync/fx";
 import { classifyCharge, classifyFullChargeDetail, FULL_CHARGE_DETAIL_LABEL, type FullChargeDetail } from "@/sync/billing";
 
 export const runtime = "nodejs";
@@ -33,6 +34,7 @@ interface ProductRow {
   fullStockUnavailableQty: number | null;
   fullSince: string | null;
   currentCost: number | null;
+  currentCostUsdBase?: number | null;
   lowStockThreshold: number | null;
 }
 
@@ -54,6 +56,8 @@ export async function GET(request: NextRequest) {
     const hasLowStock = await hasColumn(client, "products", "low_stock_threshold");
     const hasThumbnail = await hasColumn(client, "products", "thumbnail");
 
+    const fx = await loadFx(client, account.id);
+    const hasCostUsd = await hasColumn(client, "product_costs", "cost_usd");
     const productsResult = await client.query(
       `SELECT p.id, p.title,
               ${hasThumbnail ? "p.thumbnail" : "NULL::text"} as thumbnail,
@@ -61,7 +65,8 @@ export async function GET(request: NextRequest) {
               p.full_stock_unavailable_qty as "fullStockUnavailableQty",
               ${hasFullSince ? "p.full_since" : "NULL::timestamptz"} as "fullSince",
               ${hasLowStock ? "p.low_stock_threshold" : "NULL::integer"} as "lowStockThreshold",
-              (SELECT cost FROM product_costs pc WHERE pc.account_id = p.account_id AND pc.product_id = p.id ORDER BY pc.valid_from DESC LIMIT 1) as "currentCost"
+              (SELECT cost FROM product_costs pc WHERE pc.account_id = p.account_id AND pc.product_id = p.id ORDER BY pc.valid_from DESC LIMIT 1) as "currentCost",
+              ${hasCostUsd ? `(SELECT cost_usd FROM product_costs pc WHERE pc.account_id = p.account_id AND pc.product_id = p.id ORDER BY pc.valid_from DESC LIMIT 1)` : "NULL::double precision"} as "currentCostUsdBase"
        FROM products p
        WHERE p.account_id = $1 AND p.logistic_type = 'fulfillment'
        ORDER BY p.title`,
@@ -85,7 +90,12 @@ export async function GET(request: NextRequest) {
       const unavailableQty = p.fullStockUnavailableQty ?? 0;
       // Capital inmovilizado: TODO lo guardado físicamente, disponible o no
       // (dañado, en revisión) — esa plata sigue inmovilizada igual.
-      const fullStockValue = p.currentCost !== null ? (availableQty + unavailableQty) * p.currentCost : null;
+      // Un costo cargado en dólares se valúa al dólar de hoy.
+      const unitCost =
+        p.currentCost !== null
+          ? effectiveCost({ cost: Number(p.currentCost), costUsd: p.currentCostUsdBase === null || p.currentCostUsdBase === undefined ? null : Number(p.currentCostUsdBase) }, fx, new Date())
+          : null;
+      const fullStockValue = unitCost !== null ? (availableQty + unavailableQty) * unitCost : null;
       const daysInFull = p.fullSince ? Math.floor((now - new Date(p.fullSince).getTime()) / 86400000) : null;
       const oldStockRisk = daysInFull !== null && daysInFull >= OLD_STOCK_DAYS_THRESHOLD;
 

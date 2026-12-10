@@ -5,6 +5,7 @@ import { resolveCurrentAccount } from "@/lib/current-account";
 import { revenueStatusFilter } from "@/lib/order-status";
 import { recalculateProduct, healRecentCostEdits } from "@/sync/sync-service";
 import { appliesIva } from "@/db/accounts";
+import { effectiveCost, loadFx } from "@/sync/fx";
 
 export const runtime = "nodejs";
 
@@ -39,6 +40,14 @@ export async function GET(request: NextRequest) {
     const costFxCol = hasCostFx
       ? `(SELECT exchange_rate FROM product_costs pc WHERE pc.account_id = p.account_id AND pc.product_id = p.id ORDER BY pc.valid_from DESC LIMIT 1) as "currentCostExchangeRate",`
       : `NULL::double precision as "currentCostExchangeRate",`;
+    // Costo cargado en dólares (migración 030): se muestra al dólar de HOY, el
+    // mismo con el que se valúan las ventas de hoy, para que el costo, el
+    // margen y el valor en Full no queden con el dólar del día que se cargó.
+    const hasCostUsd = await hasColumn(client, "product_costs", "cost_usd");
+    const costUsdCol = hasCostUsd
+      ? `(SELECT cost_usd FROM product_costs pc WHERE pc.account_id = p.account_id AND pc.product_id = p.id ORDER BY pc.valid_from DESC LIMIT 1) as "currentCostUsdBase",`
+      : `NULL::double precision as "currentCostUsdBase",`;
+    const fx = await loadFx(client, account.id);
     // Antes de leer el beneficio, se corrigen las ventas de productos con un
     // costo editado hace poco que hayan quedado con el costo viejo aplicado
     // (ver healRecentCostEdits). Si falla, se muestra lo que hay: nunca debe
@@ -59,6 +68,7 @@ export async function GET(request: NextRequest) {
               ${fullCols}
               ${lowStockCol},
               ${costFxCol}
+              ${costUsdCol}
               (SELECT cost FROM product_costs pc WHERE pc.account_id = p.account_id AND pc.product_id = p.id ORDER BY pc.valid_from DESC LIMIT 1) as "currentCost",
               (SELECT count(*)::int FROM product_costs pc WHERE pc.account_id = p.account_id AND pc.product_id = p.id) as "costEntries",
               (SELECT COALESCE(SUM(oi.quantity), 0) FROM order_items oi JOIN orders o ON o.account_id = oi.account_id AND o.id = oi.order_id
@@ -92,6 +102,7 @@ export async function GET(request: NextRequest) {
       lowStockThreshold: number | null;
       currentCost: number | null;
       currentCostExchangeRate: number | null;
+      currentCostUsdBase: number | null;
       unitsSold: number;
       totalProfit: number;
       lastSaleDate: string | Date | null;
@@ -100,7 +111,13 @@ export async function GET(request: NextRequest) {
     // El margen descuenta la alícuota de otros impuestos de la CUENTA. Antes
     // salía de un impuesto cargado producto por producto, que ya no existe:
     // seguir leyéndolo mostraría márgenes calculados con datos viejos.
-    return rows.map((r) => {
+    return rows.map((row) => {
+      const usdBase = row.currentCostUsdBase === null || row.currentCostUsdBase === undefined ? null : Number(row.currentCostUsdBase);
+      // En dólares: dólares × dólar de hoy. Sin cotización, el costo en pesos guardado.
+      const r =
+        usdBase !== null && usdBase > 0 && row.currentCost !== null
+          ? { ...row, currentCost: effectiveCost({ cost: Number(row.currentCost), costUsd: usdBase }, fx, new Date()) }
+          : row;
       const inFull = r.logisticType === "fulfillment";
       // El stock "de verdad" de un producto en Full es el que tiene guardado
       // ahí, no el `stock` de la publicación (que ML también expone, pero no
@@ -129,14 +146,18 @@ export async function GET(request: NextRequest) {
       // ese TC guardado (costos cargados antes de la migración 019, o nunca
       // cargados) no hay con qué convertir.
       const currentCostUsd =
-        r.currentCost !== null && r.currentCostExchangeRate !== null && r.currentCostExchangeRate > 0
-          ? r.currentCost / r.currentCostExchangeRate
-          : null;
+        usdBase !== null && usdBase > 0
+          ? usdBase
+          : r.currentCost !== null && r.currentCostExchangeRate !== null && r.currentCostExchangeRate > 0
+            ? r.currentCost / r.currentCostExchangeRate
+            : null;
       return {
         ...r,
         effectiveStock,
         fullStockValue,
         currentCostUsd,
+        /** El costo está cargado en dólares y sigue al dólar de cada día. */
+        costInUsd: usdBase !== null && usdBase > 0,
         lastSaleDate: r.lastSaleDate ? new Date(r.lastSaleDate).toISOString() : null,
         marginPct:
           r.currentCost !== null && r.currentPrice > 0
@@ -157,7 +178,7 @@ export async function PATCH(request: NextRequest) {
   if (!account) return NextResponse.json({ error: "No autorizado" }, { status: 401 });
 
   const body = await request.json().catch(() => ({}));
-  const { productId, cost, exchangeRate, costCurrency, lowStockThreshold, replaceHistory } = body as {
+  const { productId, cost, costUsd: costUsdInput, exchangeRate, costCurrency, lowStockThreshold, replaceHistory } = body as {
     productId: string;
     cost?: number;
     /** Corrige el costo de TODAS las ventas (borra el historial antes de
@@ -172,6 +193,8 @@ export async function PATCH(request: NextRequest) {
     /** En qué moneda lo escribió el vendedor. Solo informativo: `cost` sigue
      * siempre en pesos, ya convertido si hacía falta. */
     costCurrency?: "ARS" | "USD";
+    /** Costo por unidad en dólares, exacto (sin pasar por el tipo de cambio). Solo con costCurrency "USD". */
+    costUsd?: number;
     lowStockThreshold?: number | null;
   };
   if (!productId) {
@@ -184,6 +207,9 @@ export async function PATCH(request: NextRequest) {
   }
   if (hasCost && (typeof cost !== "number" || cost < 0)) {
     return NextResponse.json({ error: "cost tiene que ser un número >= 0." }, { status: 400 });
+  }
+  if (costUsdInput !== undefined && (typeof costUsdInput !== "number" || !Number.isFinite(costUsdInput) || costUsdInput <= 0)) {
+    return NextResponse.json({ error: "costUsd tiene que ser un número > 0, o no mandarlo." }, { status: 400 });
   }
   if (hasCost && exchangeRate !== undefined && exchangeRate !== null && (typeof exchangeRate !== "number" || exchangeRate <= 0)) {
     return NextResponse.json({ error: "exchangeRate tiene que ser un número > 0, o no mandarlo." }, { status: 400 });
@@ -218,7 +244,13 @@ export async function PATCH(request: NextRequest) {
       // En dólares se guarda también el valor en USD: cada venta lo multiplica
       // por el dólar de su día (ver sync/fx.ts).
       const costUsd =
-        costCurrency === "USD" && typeof exchangeRate === "number" && exchangeRate > 0 ? Math.round((cost! / exchangeRate) * 10000) / 10000 : null;
+        costCurrency !== "USD"
+          ? null
+          : typeof costUsdInput === "number"
+            ? Math.round(costUsdInput * 10000) / 10000
+            : typeof exchangeRate === "number" && exchangeRate > 0
+              ? Math.round((cost! / exchangeRate) * 10000) / 10000
+              : null;
       if (await hasColumn(client, "product_costs", "cost_usd")) {
         await client.query(
           `INSERT INTO product_costs (account_id, product_id, cost, valid_from, exchange_rate, cost_currency, cost_usd) VALUES ($1, $2, $3, $4, $5, $6, $7)`,

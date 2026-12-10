@@ -18,6 +18,8 @@ interface Product {
    * costo (ver migración 019). Null si ese costo se cargó antes de que
    * existiera esto, o si nunca se cargó ningún costo. */
   currentCostUsd: number | null;
+  /** El costo está cargado en dólares: el costo en pesos que se muestra es al dólar de hoy. */
+  costInUsd?: boolean;
   thumbnail: string | null;
   unitsSold: number;
   totalProfit: number;
@@ -840,6 +842,13 @@ export default function ProductosPage() {
     // pesos, como siempre.
     const rate = Number(exchangeRate);
     const hasValidRate = exchangeRate.trim() !== "" && !Number.isNaN(rate) && rate > 0;
+    // Un producto cargado en dólares sigue en dólares aunque se apriete
+    // "Guardar" sin tocar nada (o solo para aplicarlo a las otras
+    // publicaciones): si se mandara como pesos, dejaría de seguir al dólar.
+    const currency: "ARS" | "USD" = lastEditedCurrency[productId] ?? (product?.costInUsd ? "USD" : "ARS");
+    const usdDraft = draft?.usd ?? (product?.currentCostUsd != null ? String(product.currentCostUsd) : "");
+    const usdValue = Number(usdDraft);
+    const costUsd = currency === "USD" && usdDraft.trim() !== "" && Number.isFinite(usdValue) && usdValue > 0 ? usdValue : undefined;
     setErrors((prev) => ({ ...prev, [productId]: "" }));
     setSavingId(productId);
     try {
@@ -851,7 +860,8 @@ export default function ProductosPage() {
         productId,
         cost: rawCost,
         exchangeRate: hasValidRate ? rate : null,
-        costCurrency: lastEditedCurrency[productId] ?? "ARS",
+        costCurrency: currency,
+        ...(costUsd !== undefined ? { costUsd } : {}),
         // Editar el costo acá es corregirlo: vale para todas las ventas, no solo desde hoy.
         replaceHistory: true,
       });
@@ -865,7 +875,8 @@ export default function ProductosPage() {
           productId: twin.id,
           cost: rawCost,
           exchangeRate: hasValidRate ? rate : null,
-          costCurrency: lastEditedCurrency[productId] ?? "ARS",
+          costCurrency: currency,
+          ...(costUsd !== undefined ? { costUsd } : {}),
           replaceHistory: true,
         });
         if (!res.ok) {
